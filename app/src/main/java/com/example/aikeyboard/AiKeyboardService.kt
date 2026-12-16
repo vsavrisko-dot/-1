@@ -1,6 +1,7 @@
 package com.example.aikeyboard
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -79,7 +80,18 @@ class AiKeyboardService : InputMethodService() {
     private var onlineErrors = 0
     private val finishOnlineTask = Runnable { endOnline() }
 
+    // буфер обміну: скопійований текст над цифрами
+    private var clipText: String? = null
+    private var clipDismissed: String? = null
+    private var clipMgr: ClipboardManager? = null
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        readClip(true)
+        if (::root.isInitialized) render()
+    }
+
     // видалення: жести
+    private var backHeld = false
+    private var renderPending = false
     private var lastBackUp = 0L
     private var backDownAt = 0L
     private var holdTask: Runnable? = null
@@ -103,6 +115,8 @@ class AiKeyboardService : InputMethodService() {
         super.onCreate()
         sounds = KeySounds(this)
         runCatching { sounds.init() }
+        clipMgr = getSystemService(ClipboardManager::class.java)
+        runCatching { clipMgr?.addPrimaryClipChangedListener(clipListener) }
         Thread {
             runCatching { dictUk = Dict.load(this, "uk_words.txt", UK_ALPHA) }
             runCatching { dictEn = Dict.load(this, "en_words.txt", EN_ALPHA) }
@@ -131,6 +145,7 @@ class AiKeyboardService : InputMethodService() {
         learned.addAll(Prefs.prefs(this).getStringSet("learned", emptySet()) ?: emptySet())
         pushUserWords()
         undo = null
+        readClip(false)
         if (!caps) shift = autoCapOn() && needCap()
         if (::root.isInitialized) render()   // застосувати змінені налаштування
         // Завантажуємо модель наперед, щоб перше диктування не чекало
@@ -151,6 +166,7 @@ class AiKeyboardService : InputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         hideBubble()
+        stopBackRepeat()
         if (gemini != null) {
             recorder.stop()
             currentInputConnection?.finishComposingText()
@@ -173,6 +189,8 @@ class AiKeyboardService : InputMethodService() {
 
     override fun onDestroy() {
         ui.removeCallbacks(partialTick)
+        stopBackRepeat()
+        runCatching { clipMgr?.removePrimaryClipChangedListener(clipListener) }
         destroyOnline()
         recorder.stop()
         sounds.release()
@@ -267,11 +285,13 @@ class AiKeyboardService : InputMethodService() {
     private fun hideBubble() { bubble?.visibility = View.GONE }
 
     private fun render() {
+        stopBackRepeat()
         loadStyle()
         root.removeAllViews()
         root.setBackgroundColor(pal.bg)
         root.setPadding(dp(3), dp(2), dp(3), dp(4))
         root.addView(topBar())
+        if (mode != Mode.EMOJI) clipRow()?.let { root.addView(it) }
         if (Prefs.bool(this, "numrow", true) && (mode == Mode.UK || mode == Mode.EN)) {
             root.addView(numberRow())
         }
@@ -394,6 +414,42 @@ class AiKeyboardService : InputMethodService() {
     private fun backKey(weight: Float = 1.4f) =
         key("⌫", weight, true, kind = 1, touch = backspaceTouch()) { }
 
+    /** Скопійований текст: натисніть, щоб вставити; ✕ ховає. */
+    private fun clipRow(): LinearLayout? {
+        val t = clipText ?: return null
+        if (!Prefs.bool(this, "clipboard", true)) return null
+        val chip = key("📋  " + t.replace(Regex("\\s+"), " ").take(80), 1f, true, heightFactor = 0.8f) {
+            commit(t)
+            clipDismissed = t
+            clipText = null
+            render()
+        }
+        chip.maxLines = 1
+        chip.ellipsize = TextUtils.TruncateAt.END
+        chip.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        chip.setPadding(dp(12), 0, dp(12), 0)
+        chip.textSize = fontSp * 0.75f
+        val close = key("✕", 0.18f, true, heightFactor = 0.8f) {
+            clipDismissed = t
+            clipText = null
+            render()
+        }
+        return row(listOf(chip, close))
+    }
+
+    private fun readClip(fresh: Boolean) {
+        if (!Prefs.bool(this, "clipboard", true)) { clipText = null; return }
+        val clip = try { clipMgr?.primaryClip } catch (_: Exception) { null }
+        if (clip == null || clip.itemCount == 0) return
+        val t = clip.getItemAt(0).coerceToText(this)?.toString()?.trim().orEmpty()
+        if (t.isEmpty() || t.length > 3000) { clipText = null; return }
+        if (!fresh) {
+            val age = System.currentTimeMillis() - clip.description.timestamp
+            if (age > 3_600_000L || t == clipDismissed) { clipText = null; return }
+        }
+        clipText = t
+    }
+
     private fun numberRow() = row("1234567890".map { c ->
         key(c.toString(), heightFactor = 0.85f, kind = 0, preview = true) { typeKeyChar(c.toString()) }
     })
@@ -514,13 +570,13 @@ class AiKeyboardService : InputMethodService() {
         afterKey()
     }
 
-    /** Утримання: видалення по одному слову. */
-    private fun deleteWord() {
-        val ic = currentInputConnection ?: return
+    /** Утримання: видалення по одному слову. Повертає false, якщо видаляти вже нічого. */
+    private fun deleteWord(): Boolean {
+        val ic = currentInputConnection ?: return false
         undo = null
-        if (!ic.getSelectedText(0).isNullOrEmpty()) { ic.commitText("", 1); afterKey(); return }
-        val before = ic.getTextBeforeCursor(120, 0)?.toString() ?: return
-        if (before.isEmpty()) return
+        if (!ic.getSelectedText(0).isNullOrEmpty()) { ic.commitText("", 1); afterKey(); return true }
+        val before = ic.getTextBeforeCursor(120, 0)?.toString() ?: return false
+        if (before.isEmpty()) return false
         var i = before.length
         while (i > 0 && before[i - 1].isWhitespace()) i--
         if (i > 0) {
@@ -532,6 +588,7 @@ class AiKeyboardService : InputMethodService() {
         }
         ic.deleteSurroundingText(before.length - i, 0)
         afterKey()
+        return true
     }
 
     /** Подвійний дотик і утримання: видалити весь текст у полі. */
@@ -544,9 +601,19 @@ class AiKeyboardService : InputMethodService() {
         afterKey()
     }
 
+    private fun stopBackRepeat() {
+        holdTask?.let { ui.removeCallbacks(it) }
+        holdTask = null
+        repeatTask?.let { ui.removeCallbacks(it) }
+        repeatTask = null
+        backHeld = false
+    }
+
     private fun backspaceTouch() = View.OnTouchListener { v, e ->
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                stopBackRepeat()
+                backHeld = true
                 pressVisual(v, true)
                 feedback(v, 1)
                 val now = SystemClock.uptimeMillis()
@@ -554,13 +621,17 @@ class AiKeyboardService : InputMethodService() {
                 backDownAt = now
                 backspace()
                 val hold = Runnable {
+                    if (!backHeld) return@Runnable
                     v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     if (dbl) {
                         clearAll()
                     } else {
                         val r = object : Runnable {
                             override fun run() {
-                                deleteWord()
+                                // кнопка зникла або відпущена: зупиняємось
+                                if (!backHeld || !v.isAttachedToWindow) { repeatTask = null; return }
+                                // дійшли до початку тексту: зупиняємось, без звуку
+                                if (!deleteWord()) { repeatTask = null; return }
                                 if (soundOn) sounds.play(1, soundVol)
                                 ui.postDelayed(this, 170)
                             }
@@ -574,12 +645,10 @@ class AiKeyboardService : InputMethodService() {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 pressVisual(v, false)
-                holdTask?.let { ui.removeCallbacks(it) }
-                holdTask = null
-                repeatTask?.let { ui.removeCallbacks(it) }
-                repeatTask = null
+                stopBackRepeat()
                 val now = SystemClock.uptimeMillis()
                 lastBackUp = if (e.actionMasked == MotionEvent.ACTION_UP && now - backDownAt < 450) now else 0L
+                if (renderPending) { renderPending = false; render() }
             }
         }
         true
@@ -610,7 +679,9 @@ class AiKeyboardService : InputMethodService() {
     private fun afterKey() {
         val before = shift
         if (!caps) shift = autoCapOn() && needCap()
-        if (shift != before) render() else updateSuggestions()
+        if (shift != before) {
+            if (backHeld) renderPending = true else render()
+        } else updateSuggestions()
     }
 
     private fun dict(): Dict? = when (mode) { Mode.UK -> dictUk; Mode.EN -> dictEn; else -> null }

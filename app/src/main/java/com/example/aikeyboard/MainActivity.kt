@@ -184,6 +184,7 @@ class MainActivity : Activity() {
         toggle("Підказки слів зверху", "suggest", true)
         toggle("Автовиправлення", "autocorrect", true)
         toggle("Велика літера на початку речення", "autocap", true)
+        toggle("Показувати скопійований текст над цифрами (натисніть, щоб вставити)", "clipboard", true)
         button("Забути слова, яким я скасував автовиправлення") {
             sp().edit().remove("learned").apply()
         }
